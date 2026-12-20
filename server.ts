@@ -491,8 +491,31 @@ async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // HMR is disabled in this environment; keep @vite/client exports intact
+    // while preventing the unused WebSocket connection error in the console.
+    app.use('/@vite/client', async (_req: Request, res: Response, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) {
+          next();
+          return;
+        }
+        const patched = result.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR disabled: skipped WebSocket connect */'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;'
+          );
+        res.type('application/javascript').send(patched);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {
