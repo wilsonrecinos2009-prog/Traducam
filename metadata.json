@@ -1,0 +1,6 @@
+{
+  "name": "TraducCam",
+  "description": "Traductor visual en tiempo real que detecta texto frente a la cámara, reconoce el idioma automáticamente y superpone la traducción al español.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
