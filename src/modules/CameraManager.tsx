@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Play, RefreshCw } from 'lucide-react';
 import {
   PERFORMANCE_PRESETS,
   type CameraStatus,
@@ -28,7 +29,8 @@ export interface CameraManagerProps {
 
 /**
  * CameraManager
- * Handles live rear/front camera streams, automatic permission flow,
+ * Manages live rear/front camera streams with Android-safe constraints,
+ * guaranteed video playback retries, a stalled/black-frame watchdog,
  * HTTPS safety checks, exact object-cover / object-contain geometry reporting,
  * and asynchronous non-blocking periodic frame analysis.
  */
@@ -56,6 +58,10 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
   const isAnalyzingRef = useRef(false);
   const backoffUntilRef = useRef(0);
   const lastForceScanRef = useRef(forceScanToken);
+  const cameraDeviceIndexRef = useRef(0);
+
+  const [needsPlayGesture, setNeedsPlayGesture] = useState(false);
+  const [videoReady, setVideoReady] = useState(false);
 
   const reportGeometry = useCallback(() => {
     const container = containerRef.current;
@@ -93,6 +99,37 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     }
   }, [facingMode, onGeometryChange, staticImageUrl]);
 
+  const ensureVideoPlaying = useCallback(async (): Promise<boolean> => {
+    const video = videoRef.current;
+    if (!video || !streamRef.current) return false;
+
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.setAttribute('muted', '');
+
+    if (video.srcObject !== streamRef.current) {
+      video.srcObject = streamRef.current;
+    }
+
+    try {
+      await video.play();
+      setNeedsPlayGesture(false);
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setVideoReady(true);
+        reportGeometry();
+        return true;
+      }
+      return false;
+    } catch {
+      // Android WebKit/Brave sometimes blocks autoplay until a user tap
+      setNeedsPlayGesture(true);
+      return false;
+    }
+  }, [reportGeometry]);
+
   const stopStream = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -105,8 +142,11 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       streamRef.current = null;
     }
     if (videoRef.current) {
+      videoRef.current.pause();
       videoRef.current.srcObject = null;
     }
+    setVideoReady(false);
+    setNeedsPlayGesture(false);
   }, []);
 
   // Measure container resizes / orientation changes on Android
@@ -131,13 +171,80 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     }
 
     let cancelled = false;
+    let watchdogTimer: number | null = null;
+
+    const acquireStream = async (): Promise<MediaStream> => {
+      const constraintSteps: MediaStreamConstraints[] = [
+        // Step 1: Android-safe 720p ideal (avoids black 1080p HAL buffers in portrait)
+        {
+          audio: false,
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+        },
+        // Step 2: Bare facingMode constraint
+        {
+          audio: false,
+          video: { facingMode: facingMode === 'environment' ? 'environment' : 'user' },
+        },
+        // Step 3: Universal fallback (works on single-cam / restricted Android browsers)
+        {
+          audio: false,
+          video: true,
+        },
+      ];
+
+      // On manual retry, try cycling through concrete camera deviceIds if multiple exist
+      if (cameraRetryToken > 0 && navigator.mediaDevices.enumerateDevices) {
+        try {
+          const all = await navigator.mediaDevices.enumerateDevices();
+          const cams = all.filter((d) => d.kind === 'videoinput' && d.deviceId);
+          if (cams.length > 1) {
+            const preferred = cams.filter((c) => {
+              const label = c.label.toLowerCase();
+              return facingMode === 'environment'
+                ? /back|rear|trasera|environment/.test(label)
+                : /front|frontal|user|selfie/.test(label);
+            });
+            const pool = preferred.length > 0 ? preferred : cams;
+            const chosen = pool[cameraDeviceIndexRef.current % pool.length];
+            cameraDeviceIndexRef.current += 1;
+            if (chosen?.deviceId) {
+              constraintSteps.unshift({
+                audio: false,
+                video: { deviceId: { exact: chosen.deviceId } },
+              });
+            }
+          }
+        } catch {
+          // Ignore enumeration error and use standard constraints
+        }
+      }
+
+      let lastErr: unknown;
+      for (const constraints of constraintSteps) {
+        try {
+          return await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (err) {
+          lastErr = err;
+          const name = (err as DOMException)?.name;
+          if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+            throw err;
+          }
+        }
+      }
+      throw lastErr;
+    };
 
     const startCamera = async () => {
       stopStream();
       engine.resetTracking();
       onAnalysisError(null);
+      setVideoReady(false);
+      setNeedsPlayGesture(false);
 
-      // Camera requires HTTPS (or localhost)
       const isLocalhost =
         window.location.hostname === 'localhost' ||
         window.location.hostname === '127.0.0.1' ||
@@ -160,32 +267,8 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
 
       onStatusChange('requesting', null);
 
-      const preset = PERFORMANCE_PRESETS[settings.performanceProfile];
-      const idealWidth = settings.performanceProfile === 'eco' ? 1280 : 1920;
-      const idealHeight = settings.performanceProfile === 'eco' ? 720 : 1080;
-
       try {
-        let stream: MediaStream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: {
-              facingMode: { ideal: facingMode },
-              width: { ideal: idealWidth },
-              height: { ideal: idealHeight },
-            },
-          });
-        } catch (firstErr) {
-          const name = (firstErr as DOMException)?.name;
-          if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-            throw firstErr;
-          }
-          // Fallback to minimal constraints for older/low-range Android devices
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: { facingMode: facingMode === 'environment' ? 'environment' : 'user' },
-          });
-        }
+        const stream = await acquireStream();
 
         if (cancelled) {
           for (const t of stream.getTracks()) t.stop();
@@ -193,15 +276,11 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
         }
 
         streamRef.current = stream;
-        const video = videoRef.current;
-        if (video) {
-          video.srcObject = stream;
-          await video.play().catch(() => {
-            // Autoplay will finish once loadedmetadata fires
-          });
-        }
 
-        // Check whether device has more than one camera (for flip control)
+        // Note: intentionally avoid applyConstraints({ focusMode: 'continuous' }),
+        // which causes black/frozen frames on several Android OEM camera HALs (EMUI/MIUI).
+        await ensureVideoPlaying();
+
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
           const videoInputs = devices.filter((d) => d.kind === 'videoinput');
@@ -210,26 +289,20 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
           onHasMultipleCameras(true);
         }
 
-        // Try enabling continuous autofocus/exposure on supported Android devices
-        const videoTrack = stream.getVideoTracks()[0];
-        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
-          try {
-            const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
-              focusMode?: string[];
-            };
-            if (caps.focusMode?.includes('continuous')) {
-              await videoTrack.applyConstraints({
-                advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
-              });
-            }
-          } catch {
-            // Non-critical enhancement
+        // Watchdog: if hardware camera is active yet video stays blank/paused on Android,
+        // surface a clear one-tap play/retry affordance instead of a silent black screen.
+        watchdogTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          const v = videoRef.current;
+          if (!v || v.paused || v.videoWidth === 0 || v.readyState < 2) {
+            setNeedsPlayGesture(true);
+          } else {
+            setVideoReady(true);
+            setNeedsPlayGesture(false);
+            onStatusChange('active', null);
+            reportGeometry();
           }
-        }
-
-        void preset; // Keep dependency clean
-        onStatusChange('active', null);
-        reportGeometry();
+        }, 2200);
       } catch (err) {
         if (cancelled) return;
         const domErr = err as DOMException;
@@ -260,11 +333,23 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
 
     return () => {
       cancelled = true;
+      if (watchdogTimer !== null) window.clearTimeout(watchdogTimer);
       stopStream();
     };
-    // Intentionally exclude settings.performanceProfile so changing speed doesn't flicker the camera stream
+    // Intentionally exclude settings.performanceProfile so changing speed doesn't flicker the stream
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [facingMode, cameraRetryToken, staticImageUrl, stopStream]);
+  }, [facingMode, cameraRetryToken, staticImageUrl, stopStream, ensureVideoPlaying]);
+
+  // Resume playback cleanly if the user switches back to the browser tab on Android
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (!document.hidden && streamRef.current && !staticImageUrl) {
+        void ensureVideoPlaying();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [ensureVideoPlaying, staticImageUrl]);
 
   // Analyze uploaded static photo immediately once loaded
   const runStaticImageAnalysis = useCallback(async () => {
@@ -418,7 +503,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     };
   }, [analyzeCurrentVideoFrame, isPaused, settings.performanceProfile, staticImageUrl]);
 
-  // Manual immediate rescan trigger (e.g. after switching focus, mode, or tapping rescan)
+  // Manual immediate rescan trigger
   useEffect(() => {
     if (forceScanToken === lastForceScanRef.current) return;
     lastForceScanRef.current = forceScanToken;
@@ -433,9 +518,23 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     }
   }, [analyzeCurrentVideoFrame, engine, forceScanToken, runStaticImageAnalysis, settings.engineMode, staticImageUrl]);
 
+  const handleManualPlay = () => {
+    void ensureVideoPlaying().then((started) => {
+      if (started) {
+        onStatusChange('active', null);
+        void analyzeCurrentVideoFrame(true);
+      }
+    });
+  };
+
   return (
     <div
       ref={containerRef}
+      onClick={() => {
+        if (!staticImageUrl && streamRef.current && (needsPlayGesture || !videoReady)) {
+          handleManualPlay();
+        }
+      }}
       className="relative h-full w-full overflow-hidden bg-[#070a0f] select-none"
     >
       {/* Live Camera Feed */}
@@ -444,17 +543,83 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
         autoPlay
         playsInline
         muted
-        onLoadedMetadata={reportGeometry}
+        disablePictureInPicture
+        onLoadedMetadata={() => {
+          reportGeometry();
+          void ensureVideoPlaying();
+        }}
+        onCanPlay={() => {
+          reportGeometry();
+          void ensureVideoPlaying();
+        }}
         onPlaying={() => {
+          setVideoReady(true);
+          setNeedsPlayGesture(false);
           reportGeometry();
           if (!isPaused && !staticImageUrl) {
             onStatusChange('active', null);
           }
         }}
-        className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${
+        className={`absolute inset-0 z-0 h-full w-full object-cover transform-gpu transition-opacity duration-200 ${
           staticImageUrl ? 'opacity-0 pointer-events-none' : 'opacity-100'
         } ${facingMode === 'user' ? 'scale-x-[-1]' : ''}`}
       />
+
+      {/* Android Fallback: Stream opened but browser paused/stalled the video layer */}
+      {!staticImageUrl && needsPlayGesture && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#070a0f]/80 px-6 text-center backdrop-blur-sm">
+          <div className="max-w-xs space-y-4">
+            <p className="text-sm font-medium text-slate-100">
+              La vista de cámara está en espera en este dispositivo.
+            </p>
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleManualPlay();
+                }}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-teal-500 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-teal-400 active:scale-[0.98]"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                <span>Mostrar cámara</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setNeedsPlayGesture(false);
+                  stopStream();
+                  onStatusChange('requesting', null);
+                  // Trigger next camera lens via parent-free quick reacquire
+                  void navigator.mediaDevices
+                    .enumerateDevices()
+                    .then(async (all) => {
+                      const cams = all.filter((d) => d.kind === 'videoinput' && d.deviceId);
+                      const chosen = cams[cameraDeviceIndexRef.current % Math.max(1, cams.length)];
+                      cameraDeviceIndexRef.current += 1;
+                      const stream = await navigator.mediaDevices.getUserMedia({
+                        audio: false,
+                        video: chosen?.deviceId
+                          ? { deviceId: { exact: chosen.deviceId } }
+                          : { facingMode: { ideal: facingMode } },
+                      });
+                      streamRef.current = stream;
+                      await ensureVideoPlaying();
+                    })
+                    .catch(() => {
+                      setNeedsPlayGesture(true);
+                    });
+                }}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/10 px-4 text-xs font-medium text-white transition-colors hover:bg-white/15"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Probar otra lente</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Real Uploaded / Captured Photo Fallback */}
       {staticImageUrl && (
@@ -467,18 +632,18 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
             reportGeometry();
             void runStaticImageAnalysis();
           }}
-          className="absolute inset-0 h-full w-full object-contain bg-[#070a0f]"
+          className="absolute inset-0 z-0 h-full w-full object-contain bg-[#070a0f]"
         />
       )}
 
       {/* Subtle vignette for top/bottom optical legibility */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/65 via-black/25 to-transparent"
+        className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-28 bg-gradient-to-b from-black/65 via-black/25 to-transparent"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/65 via-black/20 to-transparent"
+        className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-28 bg-gradient-to-t from-black/65 via-black/20 to-transparent"
       />
 
       {/* Overlaid layers (AR TranslationOverlay, HUD, etc.) */}
