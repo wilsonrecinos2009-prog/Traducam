@@ -200,30 +200,69 @@ function sanitizeResult(raw: unknown): FrameAnalysisResult {
   return { blocks, onlySpanishDetected, detectedLanguages };
 }
 
-function mapApiError(error: unknown): { status: number; message: string; code: string } {
-  const err = error as { status?: number; message?: string; code?: string } | null;
-  const rawMessage = typeof err?.message === 'string' ? err.message : '';
+const OCR_MODEL = 'gemini-3.5-flash-lite';
+let upstreamRateLimitedUntil = 0;
+
+function parseRetryAfterMs(rawMessage: string): number | null {
+  const match = rawMessage.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (!match) return null;
+  const hours = match[1] ? Number(match[1]) : 0;
+  const mins = match[2] ? Number(match[2]) : 0;
+  const secs = match[3] ? Number(match[3]) : 0;
+  const totalMs = (hours * 3600 + mins * 60 + secs) * 1000;
+  return totalMs > 0 ? Math.round(totalMs) : null;
+}
+
+function formatRetryHint(ms: number | null): string {
+  if (!ms) return '';
+  if (ms >= 3_600_000) {
+    const h = Math.ceil(ms / 3_600_000);
+    return ` (reintento en ~${h}h)`;
+  }
+  if (ms >= 60_000) {
+    const m = Math.ceil(ms / 60_000);
+    return ` (reintento en ~${m} min)`;
+  }
+  return ` (reintento en ~${Math.ceil(ms / 1000)}s)`;
+}
+
+function mapApiError(error: unknown): {
+  status: number;
+  message: string;
+  code: string;
+  retryAfterMs?: number;
+} {
+  const err = error as { status?: number; message?: string; code?: string; body?: string } | null;
+  const rawMessage = `${typeof err?.message === 'string' ? err.message : ''} ${typeof err?.body === 'string' ? err.body : ''}`;
   const status = typeof err?.status === 'number' ? err.status : 500;
 
   if (!process.env.GEMINI_API_KEY) {
     return {
       status: 503,
       code: 'MISSING_API_KEY',
-      message: 'El servicio de traducción no tiene configurada la clave de acceso en el servidor.',
+      message: 'El servicio de traducción en la nube no tiene clave configurada en el servidor.',
     };
   }
-  if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+  if (
+    status === 429 ||
+    rawMessage.includes('RESOURCE_EXHAUSTED') ||
+    rawMessage.includes('Rate limit exceeded') ||
+    rawMessage.includes('too_many_requests')
+  ) {
+    const retryAfterMs = parseRetryAfterMs(rawMessage) ?? 60_000;
+    upstreamRateLimitedUntil = Math.max(upstreamRateLimitedUntil, Date.now() + Math.min(retryAfterMs, 6 * 3_600_000));
     return {
       status: 429,
       code: 'RATE_LIMITED',
-      message: 'Límite de solicitudes alcanzado temporalmente. Esperando unos segundos antes de reintentar.',
+      retryAfterMs,
+      message: `Límite gratuito de la nube alcanzado${formatRetryHint(retryAfterMs)}.`,
     };
   }
   if (status === 403 || status === 401 || rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
     return {
       status: 403,
       code: 'AUTH_ERROR',
-      message: 'No se pudo autenticar con el motor de reconocimiento visual.',
+      message: 'No se pudo autenticar con el motor de reconocimiento visual en la nube.',
     };
   }
   if (rawMessage.includes('fetch') || rawMessage.includes('ENOTFOUND') || rawMessage.includes('timeout')) {
@@ -289,9 +328,19 @@ async function startServer() {
       return;
     }
 
+    if (Date.now() < upstreamRateLimitedUntil) {
+      const retryAfterMs = Math.max(5_000, upstreamRateLimitedUntil - Date.now());
+      res.status(429).json({
+        error: `Límite gratuito de la nube alcanzado${formatRetryHint(retryAfterMs)}.`,
+        code: 'RATE_LIMITED',
+        retryAfterMs,
+      });
+      return;
+    }
+
     try {
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: OCR_MODEL,
         system_instruction: SYSTEM_INSTRUCTION,
         input: [
           {
@@ -322,6 +371,7 @@ async function startServer() {
           onlySpanishDetected: false,
           detectedLanguages: [],
           latencyMs: Date.now() - startTime,
+          engine: 'cloud',
         });
         return;
       }
@@ -341,13 +391,19 @@ async function startServer() {
       res.json({
         ...result,
         latencyMs: Date.now() - startTime,
+        engine: 'cloud',
       });
     } catch (error) {
-      console.error('Error en /api/translate-frame:', error);
       const mapped = mapApiError(error);
+      if (mapped.code === 'RATE_LIMITED') {
+        console.warn(`[TraducCam] Cuota de ${OCR_MODEL} alcanzada; cooldown ${formatRetryHint(mapped.retryAfterMs ?? null)}`);
+      } else {
+        console.error('Error en /api/translate-frame:', error);
+      }
       res.status(mapped.status).json({
         error: mapped.message,
         code: mapped.code,
+        retryAfterMs: mapped.retryAfterMs,
       });
     }
   });
@@ -358,6 +414,16 @@ async function startServer() {
       res.status(503).json({
         error: 'El servicio de traducción no tiene configurada la clave de acceso en el servidor.',
         code: 'MISSING_API_KEY',
+      });
+      return;
+    }
+
+    if (Date.now() < upstreamRateLimitedUntil) {
+      const retryAfterMs = Math.max(5_000, upstreamRateLimitedUntil - Date.now());
+      res.status(429).json({
+        error: `Límite gratuito de la nube alcanzado${formatRetryHint(retryAfterMs)}.`,
+        code: 'RATE_LIMITED',
+        retryAfterMs,
       });
       return;
     }
@@ -377,7 +443,7 @@ async function startServer() {
 
     try {
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: OCR_MODEL,
         system_instruction:
           'You detect the language of each input string and translate it concisely and naturally into Spanish. Return JSON matching the schema in exact array order.',
         input: JSON.stringify(texts),
@@ -410,9 +476,13 @@ async function startServer() {
       const parsed = JSON.parse(interaction.output_text?.trim() || '{"items":[]}');
       res.json(parsed);
     } catch (error) {
-      console.error('Error en /api/translate-texts:', error);
       const mapped = mapApiError(error);
-      res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+      if (mapped.code === 'RATE_LIMITED') {
+        console.warn(`[TraducCam] Cuota de ${OCR_MODEL} alcanzada en /api/translate-texts`);
+      } else {
+        console.error('Error en /api/translate-texts:', error);
+      }
+      res.status(mapped.status).json({ error: mapped.message, code: mapped.code, retryAfterMs: mapped.retryAfterMs });
     }
   });
 
@@ -421,7 +491,7 @@ async function startServer() {
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

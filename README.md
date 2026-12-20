@@ -40,6 +40,16 @@ NODE_ENV=production npm start
 
 Despliega el servicio en cualquier plataforma Node.js con soporte HTTPS (por ejemplo, Cloud Run, Render o Fly.io) configurando la variable de entorno `GEMINI_API_KEY`.
 
+## Publicar en GitHub Pages
+
+Este repositorio incluye el flujo automático `.github/workflows/deploy.yml` para compilar la aplicación React/Vite y evitar la pantalla en blanco que ocurre al publicar `index.html` sin compilar:
+
+1. En GitHub, abre **Settings → Pages**.
+2. En **Build and deployment → Source**, selecciona **GitHub Actions**.
+3. Al hacer push a `main`, se compilará `dist/` con rutas relativas y se publicará automáticamente.
+
+**Importante:** GitHub Pages solo aloja archivos estáticos (no ejecuta `server.ts`). Para que el reconocimiento OCR y la traducción en vivo (`/api/translate-frame`) funcionen desde GitHub Pages, despliega también el backend Node.js en un servicio HTTPS (Cloud Run, Render, Railway, etc.) y configura la variable `VITE_API_BASE_URL` en **Settings → Secrets and variables → Actions → Variables** con la URL pública de ese servidor.
+
 ## Instalación en Android
 
 1. Abre la URL HTTPS publicada en **Google Chrome** en Android.

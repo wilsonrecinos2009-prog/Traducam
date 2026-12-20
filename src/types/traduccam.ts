@@ -4,6 +4,10 @@ export type PerformanceProfile = 'eco' | 'balanced' | 'precision';
 
 export type OverlayStyle = 'adaptive' | 'contrast' | 'glass';
 
+export type EngineMode = 'auto' | 'cloud' | 'local';
+
+export type ActiveEngine = 'cloud' | 'local';
+
 export interface TranslatedBlock {
   id: string;
   originalText: string;
@@ -36,6 +40,8 @@ export interface FrameTranslationResponse {
   onlySpanishDetected: boolean;
   detectedLanguages: string[];
   latencyMs?: number;
+  engine?: ActiveEngine;
+  fallbackNotice?: string | null;
 }
 
 export interface FrameGeometry {
@@ -49,6 +55,7 @@ export interface FrameGeometry {
 }
 
 export interface TraducCamSettings {
+  engineMode: EngineMode;
   performanceProfile: PerformanceProfile;
   overlayStyle: OverlayStyle;
   soundEnabled: boolean;
@@ -90,27 +97,28 @@ export const PERFORMANCE_PRESETS: Record<
   eco: {
     label: 'Ahorro',
     description: 'Ideal para Android de gama baja y ahorro de batería',
-    intervalMs: 2600,
+    intervalMs: 4500,
     maxDimension: 640,
     jpegQuality: 0.62,
   },
   balanced: {
     label: 'Equilibrado',
-    description: 'Buen balance entre velocidad y nitidez',
-    intervalMs: 1700,
+    description: 'Buen balance entre velocidad, nitidez y consumo',
+    intervalMs: 3000,
     maxDimension: 920,
     jpegQuality: 0.72,
   },
   precision: {
     label: 'Precisión',
     description: 'Mayor detalle para letras pequeñas en libros o menús',
-    intervalMs: 1300,
+    intervalMs: 2200,
     maxDimension: 1200,
     jpegQuality: 0.8,
   },
 };
 
 export const DEFAULT_SETTINGS: TraducCamSettings = {
+  engineMode: 'auto',
   performanceProfile: 'balanced',
   overlayStyle: 'adaptive',
   soundEnabled: false,

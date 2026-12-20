@@ -1,5 +1,7 @@
 import type {
+  ActiveEngine,
   CacheStats,
+  EngineMode,
   FrameTranslationResponse,
   RawServerBlock,
   TranslatedBlock,
@@ -33,6 +35,8 @@ export interface EngineProcessResult {
   detectedLanguages: string[];
   skippedStatic: boolean;
   latencyMs: number | null;
+  engine: ActiveEngine;
+  fallbackNotice: string | null;
 }
 
 function normalizeCacheKey(text: string): string {
@@ -78,8 +82,9 @@ export class TranslationEngine {
   private readonly recognition: TextRecognition;
   private cache: Map<string, CacheEntry>;
   private lastSignature: Uint8Array | null = null;
-  private lastSignatureAt = 0;
   private previousBlocks: TranslatedBlock[] = [];
+  private lastEngine: ActiveEngine = 'cloud';
+  private lastFallbackNotice: string | null = null;
   private spokenKeys: Set<string> = new Set();
   private idCounter = 0;
 
@@ -118,7 +123,6 @@ export class TranslationEngine {
 
   public resetTracking(): void {
     this.lastSignature = null;
-    this.lastSignatureAt = 0;
     this.previousBlocks = [];
     this.spokenKeys.clear();
   }
@@ -149,7 +153,6 @@ export class TranslationEngine {
       }
       localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(obj));
     } catch {
-      // Quota reached; trim oldest 25% and retry once
       const keys = Array.from(this.cache.keys());
       const trimCount = Math.ceil(keys.length * 0.25);
       for (let i = 0; i < trimCount; i += 1) {
@@ -162,7 +165,6 @@ export class TranslationEngine {
     const key = normalizeCacheKey(originalText);
     const hit = this.cache.get(key);
     if (!hit) return undefined;
-    // Refresh LRU order
     this.cache.delete(key);
     hit.updatedAt = Date.now();
     this.cache.set(key, hit);
@@ -188,11 +190,11 @@ export class TranslationEngine {
   public getMotionThreshold(sensitivity: 'low' | 'medium' | 'high'): number {
     switch (sensitivity) {
       case 'low':
-        return 7.5;
+        return 14;
       case 'high':
-        return 2.4;
+        return 5.5;
       default:
-        return 4.4;
+        return 9;
     }
   }
 
@@ -203,6 +205,7 @@ export class TranslationEngine {
     frame: CapturedFrame,
     options: {
       force?: boolean;
+      engineMode: EngineMode;
       motionSensitivity: 'low' | 'medium' | 'high';
       signal?: AbortSignal;
     }
@@ -212,8 +215,7 @@ export class TranslationEngine {
     if (!options.force && this.lastSignature) {
       const diff = this.recognition.computeFrameDifference(this.lastSignature, frame.signature);
       const threshold = this.getMotionThreshold(options.motionSensitivity);
-      const maxHoldMs = 11_000; // Periodic gentle refresh in case text changed without strong luminance shift
-      if (diff < threshold && now - this.lastSignatureAt < maxHoldMs) {
+      if (diff < threshold) {
         this.stats.skippedStaticFrames += 1;
         return {
           blocks: this.previousBlocks,
@@ -221,16 +223,22 @@ export class TranslationEngine {
           detectedLanguages: Array.from(new Set(this.previousBlocks.map((b) => b.detectedLanguage))),
           skippedStatic: true,
           latencyMs: this.stats.lastLatencyMs,
+          engine: this.lastEngine,
+          fallbackNotice: this.lastFallbackNotice,
         };
       }
     }
 
     this.stats.apiRequests += 1;
-    const response: FrameTranslationResponse = await this.recognition.analyzeFrame(frame, options.signal);
+    const response: FrameTranslationResponse = await this.recognition.analyzeFrame(frame, {
+      engineMode: options.engineMode,
+      signal: options.signal,
+    });
 
     this.lastSignature = frame.signature;
-    this.lastSignatureAt = now;
     this.stats.lastLatencyMs = response.latencyMs ?? null;
+    this.lastEngine = response.engine ?? 'cloud';
+    this.lastFallbackNotice = response.fallbackNotice ?? null;
 
     const mergedBlocks = this.mergeAndDeduplicate(response.blocks, now);
     this.previousBlocks = mergedBlocks;
@@ -242,6 +250,8 @@ export class TranslationEngine {
       detectedLanguages: response.detectedLanguages,
       skippedStatic: false,
       latencyMs: this.stats.lastLatencyMs,
+      engine: this.lastEngine,
+      fallbackNotice: this.lastFallbackNotice,
     };
   }
 

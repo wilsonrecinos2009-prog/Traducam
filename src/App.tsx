@@ -27,6 +27,7 @@ import { TranslationEngine, type EngineProcessResult } from './modules/Translati
 import { TranslationOverlay } from './modules/TranslationOverlay';
 import {
   DEFAULT_SETTINGS,
+  type ActiveEngine,
   type CacheStats,
   type CameraStatus,
   type FacingMode,
@@ -71,6 +72,8 @@ export default function App() {
   const [cameraRetryToken, setCameraRetryToken] = useState(0);
   const [forceScanToken, setForceScanToken] = useState(0);
   const [cacheStats, setCacheStats] = useState<CacheStats>(() => engine.getStats());
+  const [activeEngine, setActiveEngine] = useState<ActiveEngine>('cloud');
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
 
   useEffect(() => {
     registerPWAServiceWorker();
@@ -109,6 +112,8 @@ export default function App() {
       setBlocks(result.blocks);
       setOnlySpanishDetected(result.onlySpanishDetected);
       setDetectedLanguages(result.detectedLanguages);
+      setActiveEngine(result.engine);
+      setFallbackNotice(result.fallbackNotice);
       setCacheStats(engine.getStats());
 
       // Keep selected block in sync or clear if it disappeared
@@ -286,6 +291,14 @@ export default function App() {
                 }`}
               />
               <span>{statusText}</span>
+              {activeEngine === 'local' && !isCameraBlocked && (
+                <>
+                  <span aria-hidden="true" className="text-white/40">
+                    ·
+                  </span>
+                  <span>OCR local</span>
+                </>
+              )}
               {detectedSummary && blocks.length > 0 && (
                 <>
                   <span aria-hidden="true" className="text-white/40">
@@ -473,13 +486,15 @@ export default function App() {
           <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-4 pb-safe">
             {!selectedBlock && blocks.length === 0 && !analysisError && (
               <p className="text-center text-xs font-medium text-white/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-                {onlySpanishDetected
-                  ? 'El texto enfocado ya está en español.'
-                  : isPaused
-                    ? 'Traducción automática en pausa.'
-                    : cameraStatus === 'requesting'
-                      ? 'Solicitando acceso a la cámara trasera…'
-                      : 'Apunta a cualquier texto para traducirlo automáticamente.'}
+                {fallbackNotice
+                  ? fallbackNotice
+                  : onlySpanishDetected
+                    ? 'El texto enfocado ya está en español.'
+                    : isPaused
+                      ? 'Traducción automática en pausa.'
+                      : cameraStatus === 'requesting'
+                        ? 'Solicitando acceso a la cámara trasera…'
+                        : 'Apunta a cualquier texto para traducirlo automáticamente.'}
               </p>
             )}
 
@@ -534,7 +549,16 @@ export default function App() {
         isOpen={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
-        onChange={setSettings}
+        activeEngine={activeEngine}
+        onChange={(next) => {
+          const modeChanged = next.engineMode !== settings.engineMode;
+          setSettings(next);
+          if (modeChanged) {
+            setFallbackNotice(null);
+            setAnalysisError(null);
+            setForceScanToken((t) => t + 1);
+          }
+        }}
         cacheStats={cacheStats}
         onClearCache={handleClearCache}
       />

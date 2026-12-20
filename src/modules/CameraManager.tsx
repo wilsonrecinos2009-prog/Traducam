@@ -291,6 +291,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     try {
       const result = await engine.processFrame(frame, {
         force: true,
+        engineMode: settings.engineMode,
         motionSensitivity: settings.motionSensitivity,
         signal: controller.signal,
       });
@@ -317,6 +318,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     onProcessingChange,
     onResult,
     reportGeometry,
+    settings.engineMode,
     settings.motionSensitivity,
     settings.performanceProfile,
     staticImageUrl,
@@ -345,6 +347,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       try {
         const result = await engine.processFrame(frame, {
           force,
+          engineMode: settings.engineMode,
           motionSensitivity: settings.motionSensitivity,
           signal: controller.signal,
         });
@@ -358,17 +361,22 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
         if (err instanceof RecognitionError) {
           onAnalysisError(err.message, err.code);
           if (err.code === 'RATE_LIMITED') {
-            backoffUntilRef.current = Date.now() + 8000;
+            const waitMs = err.retryAfterMs ?? 60_000;
+            backoffUntilRef.current = Date.now() + Math.min(waitMs, 6 * 3_600_000);
           } else if (err.code === 'OFFLINE') {
-            backoffUntilRef.current = Date.now() + 4000;
-          } else if (err.code === 'MISSING_API_KEY' || err.code === 'AUTH_ERROR') {
-            backoffUntilRef.current = Date.now() + 15000;
+            backoffUntilRef.current = Date.now() + 5000;
+          } else if (
+            err.code === 'MISSING_API_KEY' ||
+            err.code === 'AUTH_ERROR' ||
+            err.code === 'BACKEND_UNAVAILABLE'
+          ) {
+            backoffUntilRef.current = Date.now() + 30_000;
           } else {
-            backoffUntilRef.current = Date.now() + 3000;
+            backoffUntilRef.current = Date.now() + 4500;
           }
         } else {
           onAnalysisError('No se pudo analizar el fotograma actual.');
-          backoffUntilRef.current = Date.now() + 3500;
+          backoffUntilRef.current = Date.now() + 4500;
         }
       } finally {
         if (abortControllerRef.current === controller) {
@@ -384,6 +392,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       onAnalysisError,
       onProcessingChange,
       onResult,
+      settings.engineMode,
       settings.motionSensitivity,
       settings.performanceProfile,
       staticImageUrl,
@@ -397,7 +406,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     const preset = PERFORMANCE_PRESETS[settings.performanceProfile];
     const initialTimer = window.setTimeout(() => {
       void analyzeCurrentVideoFrame(true);
-    }, 650);
+    }, 900);
 
     const intervalId = window.setInterval(() => {
       void analyzeCurrentVideoFrame(false);
@@ -409,17 +418,20 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     };
   }, [analyzeCurrentVideoFrame, isPaused, settings.performanceProfile, staticImageUrl]);
 
-  // Manual immediate rescan trigger (e.g. after switching focus or tapping rescan)
+  // Manual immediate rescan trigger (e.g. after switching focus, mode, or tapping rescan)
   useEffect(() => {
     if (forceScanToken === lastForceScanRef.current) return;
     lastForceScanRef.current = forceScanToken;
     backoffUntilRef.current = 0;
+    if (settings.engineMode !== 'local') {
+      engine.getRecognizer().resetCloudCooldown();
+    }
     if (staticImageUrl) {
       void runStaticImageAnalysis();
     } else {
       void analyzeCurrentVideoFrame(true);
     }
-  }, [analyzeCurrentVideoFrame, forceScanToken, runStaticImageAnalysis, staticImageUrl]);
+  }, [analyzeCurrentVideoFrame, engine, forceScanToken, runStaticImageAnalysis, settings.engineMode, staticImageUrl]);
 
   return (
     <div

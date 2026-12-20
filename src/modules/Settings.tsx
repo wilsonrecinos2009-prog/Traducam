@@ -2,7 +2,9 @@ import React, { useEffect } from 'react';
 import { Trash2, Wifi, X } from 'lucide-react';
 import {
   PERFORMANCE_PRESETS,
+  type ActiveEngine,
   type CacheStats,
+  type EngineMode,
   type OverlayStyle,
   type PerformanceProfile,
   type TraducCamSettings,
@@ -13,6 +15,7 @@ interface SettingsProps {
   isOpen: boolean;
   onClose: () => void;
   settings: TraducCamSettings;
+  activeEngine: ActiveEngine;
   onChange: (next: TraducCamSettings) => void;
   cacheStats: CacheStats;
   onClearCache: () => void;
@@ -21,13 +24,14 @@ interface SettingsProps {
 /**
  * Settings
  * Responsive configuration sheet (bottom sheet on mobile, side drawer on desktop).
- * Provides real performance presets for low/mid-range Android devices, overlay styling,
- * audio pronunciation toggles, persistent cache management, and PWA installation.
+ * Provides real engine mode selection, performance presets for low/mid-range Android devices,
+ * overlay styling, audio pronunciation toggles, persistent cache management, and PWA installation.
  */
 export const Settings: React.FC<SettingsProps> = ({
   isOpen,
   onClose,
   settings,
+  activeEngine,
   onChange,
   cacheStats,
   onClearCache,
@@ -83,8 +87,49 @@ export const Settings: React.FC<SettingsProps> = ({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto px-5 py-5 space-y-7 pb-safe">
-          {/* Performance Profile */}
+          {/* Recognition Engine */}
           <section className="space-y-2.5">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Motor de reconocimiento</h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                En modo automático usa la nube y cambia a OCR local gratuito si se agota la cuota o no hay servidor.
+              </p>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-white/[0.06] p-1">
+              {(
+                [
+                  { id: 'auto', label: 'Automático' },
+                  { id: 'cloud', label: 'Nube' },
+                  { id: 'local', label: 'Local' },
+                ] as { id: EngineMode; label: string }[]
+              ).map((item) => {
+                const active = settings.engineMode === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => update('engineMode', item.id)}
+                    className={`min-h-[44px] rounded-lg px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-teal-500 text-slate-950 font-semibold'
+                        : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-xs text-slate-400">
+              Motor activo:{' '}
+              <span className="font-medium text-slate-200">
+                {activeEngine === 'local' ? 'OCR local (Tesseract + MyMemory)' : 'Nube (Gemini 3.5 Flash Lite)'}
+              </span>
+            </p>
+          </section>
+
+          {/* Performance Profile */}
+          <section className="space-y-2.5 border-t border-white/10 pt-5">
             <div>
               <h3 className="text-sm font-semibold text-white">Rendimiento y análisis</h3>
               <p className="mt-0.5 text-xs text-slate-400">
