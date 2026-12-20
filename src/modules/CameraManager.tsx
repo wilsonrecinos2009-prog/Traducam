@@ -27,12 +27,18 @@ export interface CameraManagerProps {
   children?: React.ReactNode;
 }
 
+const isAndroidDevice = () =>
+  typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
+
 /**
  * CameraManager
- * Manages live rear/front camera streams with Android-safe constraints,
- * guaranteed video playback retries, a stalled/black-frame watchdog,
- * HTTPS safety checks, exact object-cover / object-contain geometry reporting,
- * and asynchronous non-blocking periodic frame analysis.
+ * Manages live rear/front camera streams with:
+ * - Android-safe 720p constraints and multi-step fallbacks
+ * - Canvas live-mirror fallback on Android to bypass hardware-video black-layer bugs
+ *   caused by backdrop-blur / overflow:hidden compositing on EMUI/MIUI/Chromium
+ * - Real pixel-brightness check & automatic lens-cycling recovery
+ * - Exact object-cover / object-contain geometry reporting
+ * - Asynchronous non-blocking periodic frame analysis
  */
 export const CameraManager: React.FC<CameraManagerProps> = ({
   facingMode,
@@ -52,9 +58,12 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const rafRef = useRef<number | null>(null);
   const isAnalyzingRef = useRef(false);
   const backoffUntilRef = useRef(0);
   const lastForceScanRef = useRef(forceScanToken);
@@ -62,6 +71,32 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
 
   const [needsPlayGesture, setNeedsPlayGesture] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
+  const [useCanvasMirror, setUseCanvasMirror] = useState(() => isAndroidDevice());
+  const [diagnosticInfo, setDiagnosticInfo] = useState<string>('');
+  const [lensRestartToken, setLensRestartToken] = useState(0);
+
+  const sampleAverageBrightness = useCallback((video: HTMLVideoElement): number => {
+    if (!video.videoWidth || !video.videoHeight) return 0;
+    if (!sampleCanvasRef.current) {
+      sampleCanvasRef.current = document.createElement('canvas');
+      sampleCanvasRef.current.width = 16;
+      sampleCanvasRef.current.height = 9;
+    }
+    const sc = sampleCanvasRef.current;
+    const ctx = sc.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return 0;
+    try {
+      ctx.drawImage(video, 0, 0, 16, 9);
+      const { data } = ctx.getImageData(0, 0, 16, 9);
+      let sum = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        sum += data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+      }
+      return sum / (16 * 9);
+    } catch {
+      return 0;
+    }
+  }, []);
 
   const reportGeometry = useCallback(() => {
     const container = containerRef.current;
@@ -99,6 +134,67 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     }
   }, [facingMode, onGeometryChange, staticImageUrl]);
 
+  const stopPreviewLoop = useCallback(() => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  }, []);
+
+  // Live 2D canvas mirror loop (renders exact object-cover pixels directly into normal DOM layer,
+  // bypassing Android hardware-overlay black-video bugs).
+  useEffect(() => {
+    if (!useCanvasMirror || staticImageUrl) {
+      stopPreviewLoop();
+      return;
+    }
+
+    let lastDraw = 0;
+    const drawFrame = (timestamp: number) => {
+      rafRef.current = window.requestAnimationFrame(drawFrame);
+      // Throttle smoothly to ~24 fps to stay light on low/mid-range Android CPUs
+      if (timestamp - lastDraw < 40) return;
+      lastDraw = timestamp;
+
+      const video = videoRef.current;
+      const canvas = previewCanvasRef.current;
+      const container = containerRef.current;
+      if (!video || !canvas || !container) return;
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      if (!cw || !ch) return;
+
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const scale = Math.max(cw / vw, ch / vh);
+      const drawW = vw * scale;
+      const drawH = vh * scale;
+      const dx = (cw - drawW) / 2;
+      const dy = (ch - drawH) / 2;
+
+      ctx.save();
+      if (facingMode === 'user') {
+        ctx.translate(cw, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(video, dx, dy, drawW, drawH);
+      ctx.restore();
+    };
+
+    rafRef.current = window.requestAnimationFrame(drawFrame);
+    return stopPreviewLoop;
+  }, [facingMode, staticImageUrl, stopPreviewLoop, useCanvasMirror]);
+
   const ensureVideoPlaying = useCallback(async (): Promise<boolean> => {
     const video = videoRef.current;
     if (!video || !streamRef.current) return false;
@@ -124,13 +220,13 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       }
       return false;
     } catch {
-      // Android WebKit/Brave sometimes blocks autoplay until a user tap
       setNeedsPlayGesture(true);
       return false;
     }
   }, [reportGeometry]);
 
   const stopStream = useCallback(() => {
+    stopPreviewLoop();
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -145,11 +241,16 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       videoRef.current.pause();
       videoRef.current.srcObject = null;
     }
+    const canvas = previewCanvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    }
     setVideoReady(false);
     setNeedsPlayGesture(false);
-  }, []);
+  }, [stopPreviewLoop]);
 
-  // Measure container resizes / orientation changes on Android
+  // Measure container resizes / orientation changes
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -162,7 +263,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     };
   }, [reportGeometry]);
 
-  // Start / restart live camera automatically whenever facingMode or retry token changes
+  // Start / restart live camera stream
   useEffect(() => {
     if (staticImageUrl) {
       stopStream();
@@ -175,7 +276,6 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
 
     const acquireStream = async (): Promise<MediaStream> => {
       const constraintSteps: MediaStreamConstraints[] = [
-        // Step 1: Android-safe 720p ideal (avoids black 1080p HAL buffers in portrait)
         {
           audio: false,
           video: {
@@ -184,31 +284,29 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
             height: { ideal: 720 },
           },
         },
-        // Step 2: Bare facingMode constraint
         {
           audio: false,
           video: { facingMode: facingMode === 'environment' ? 'environment' : 'user' },
         },
-        // Step 3: Universal fallback (works on single-cam / restricted Android browsers)
         {
           audio: false,
           video: true,
         },
       ];
 
-      // On manual retry, try cycling through concrete camera deviceIds if multiple exist
-      if (cameraRetryToken > 0 && navigator.mediaDevices.enumerateDevices) {
+      // When user explicitly retries or clicks "Probar otra lente", cycle concrete deviceIds
+      if ((cameraRetryToken > 0 || lensRestartToken > 0) && navigator.mediaDevices.enumerateDevices) {
         try {
           const all = await navigator.mediaDevices.enumerateDevices();
           const cams = all.filter((d) => d.kind === 'videoinput' && d.deviceId);
-          if (cams.length > 1) {
+          if (cams.length > 0) {
             const preferred = cams.filter((c) => {
               const label = c.label.toLowerCase();
               return facingMode === 'environment'
-                ? /back|rear|trasera|environment/.test(label)
-                : /front|frontal|user|selfie/.test(label);
+                ? /back|rear|trasera|environment|0/.test(label)
+                : /front|frontal|user|selfie|1/.test(label);
             });
-            const pool = preferred.length > 0 ? preferred : cams;
+            const pool = preferred.length > 0 && lensRestartToken === 0 ? preferred : cams;
             const chosen = pool[cameraDeviceIndexRef.current % pool.length];
             cameraDeviceIndexRef.current += 1;
             if (chosen?.deviceId) {
@@ -219,7 +317,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
             }
           }
         } catch {
-          // Ignore enumeration error and use standard constraints
+          // Ignore enumeration error
         }
       }
 
@@ -244,6 +342,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       onAnalysisError(null);
       setVideoReady(false);
       setNeedsPlayGesture(false);
+      setDiagnosticInfo('');
 
       const isLocalhost =
         window.location.hostname === 'localhost' ||
@@ -269,40 +368,54 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
 
       try {
         const stream = await acquireStream();
-
         if (cancelled) {
           for (const t of stream.getTracks()) t.stop();
           return;
         }
 
         streamRef.current = stream;
-
-        // Note: intentionally avoid applyConstraints({ focusMode: 'continuous' }),
-        // which causes black/frozen frames on several Android OEM camera HALs (EMUI/MIUI).
         await ensureVideoPlaying();
 
+        let deviceCount = 1;
         try {
           const devices = await navigator.mediaDevices.enumerateDevices();
           const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          deviceCount = videoInputs.length;
           onHasMultipleCameras(videoInputs.length > 1);
         } catch {
           onHasMultipleCameras(true);
         }
 
-        // Watchdog: if hardware camera is active yet video stays blank/paused on Android,
-        // surface a clear one-tap play/retry affordance instead of a silent black screen.
+        const track = stream.getVideoTracks()[0];
+        const trackLabel = track?.label || 'cámara';
+
+        // Watchdog: check actual decoded dimensions & brightness after 2.4s
         watchdogTimer = window.setTimeout(() => {
           if (cancelled) return;
           const v = videoRef.current;
-          if (!v || v.paused || v.videoWidth === 0 || v.readyState < 2) {
+          if (!v) return;
+
+          const brightness = sampleAverageBrightness(v);
+          const info = `${trackLabel} · ${v.videoWidth}×${v.videoHeight} · ${v.paused ? 'pausado' : 'activo'} · brillo ${Math.round(brightness)} · lentes: ${deviceCount}`;
+          setDiagnosticInfo(info);
+
+          if (v.paused || v.videoWidth === 0 || v.readyState < 2) {
             setNeedsPlayGesture(true);
-          } else {
-            setVideoReady(true);
-            setNeedsPlayGesture(false);
-            onStatusChange('active', null);
-            reportGeometry();
+            return;
           }
-        }, 2200);
+
+          if (brightness < 1.2) {
+            // Switch on canvas mirror automatically & prompt user to test another lens if pitch black
+            setUseCanvasMirror(true);
+            setNeedsPlayGesture(true);
+            return;
+          }
+
+          setVideoReady(true);
+          setNeedsPlayGesture(false);
+          onStatusChange('active', null);
+          reportGeometry();
+        }, 2400);
       } catch (err) {
         if (cancelled) return;
         const domErr = err as DOMException;
@@ -336,11 +449,10 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       if (watchdogTimer !== null) window.clearTimeout(watchdogTimer);
       stopStream();
     };
-    // Intentionally exclude settings.performanceProfile so changing speed doesn't flicker the stream
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [facingMode, cameraRetryToken, staticImageUrl, stopStream, ensureVideoPlaying]);
+  }, [facingMode, cameraRetryToken, lensRestartToken, staticImageUrl, stopStream, ensureVideoPlaying, sampleAverageBrightness]);
 
-  // Resume playback cleanly if the user switches back to the browser tab on Android
+  // Resume playback cleanly when returning to tab on Android
   useEffect(() => {
     const handleVisibility = () => {
       if (!document.hidden && streamRef.current && !staticImageUrl) {
@@ -491,7 +603,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
     const preset = PERFORMANCE_PRESETS[settings.performanceProfile];
     const initialTimer = window.setTimeout(() => {
       void analyzeCurrentVideoFrame(true);
-    }, 900);
+    }, 1000);
 
     const intervalId = window.setInterval(() => {
       void analyzeCurrentVideoFrame(false);
@@ -519,6 +631,7 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
   }, [analyzeCurrentVideoFrame, engine, forceScanToken, runStaticImageAnalysis, settings.engineMode, staticImageUrl]);
 
   const handleManualPlay = () => {
+    setUseCanvasMirror(true);
     void ensureVideoPlaying().then((started) => {
       if (started) {
         onStatusChange('active', null);
@@ -537,7 +650,8 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
       }}
       className="relative h-full w-full overflow-hidden bg-[#070a0f] select-none"
     >
-      {/* Live Camera Feed */}
+      {/* Underlying live video stream. Kept rendered at tiny opacity on Android when the
+          2D canvas mirror paints frames so Chromium never suspends decoding. */}
       <video
         ref={videoRef}
         autoPlay
@@ -560,65 +674,22 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
             onStatusChange('active', null);
           }
         }}
-        className={`absolute inset-0 z-0 h-full w-full object-cover transform-gpu transition-opacity duration-200 ${
-          staticImageUrl ? 'opacity-0 pointer-events-none' : 'opacity-100'
-        } ${facingMode === 'user' ? 'scale-x-[-1]' : ''}`}
+        className={`absolute inset-0 z-0 h-full w-full object-cover ${
+          staticImageUrl
+            ? 'opacity-0 pointer-events-none'
+            : useCanvasMirror
+              ? 'opacity-[0.02] pointer-events-none'
+              : 'opacity-100'
+        } ${facingMode === 'user' && !useCanvasMirror ? 'scale-x-[-1]' : ''}`}
       />
 
-      {/* Android Fallback: Stream opened but browser paused/stalled the video layer */}
-      {!staticImageUrl && needsPlayGesture && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#070a0f]/80 px-6 text-center backdrop-blur-sm">
-          <div className="max-w-xs space-y-4">
-            <p className="text-sm font-medium text-slate-100">
-              La vista de cámara está en espera en este dispositivo.
-            </p>
-            <div className="flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleManualPlay();
-                }}
-                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-teal-500 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-teal-400 active:scale-[0.98]"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                <span>Mostrar cámara</span>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setNeedsPlayGesture(false);
-                  stopStream();
-                  onStatusChange('requesting', null);
-                  // Trigger next camera lens via parent-free quick reacquire
-                  void navigator.mediaDevices
-                    .enumerateDevices()
-                    .then(async (all) => {
-                      const cams = all.filter((d) => d.kind === 'videoinput' && d.deviceId);
-                      const chosen = cams[cameraDeviceIndexRef.current % Math.max(1, cams.length)];
-                      cameraDeviceIndexRef.current += 1;
-                      const stream = await navigator.mediaDevices.getUserMedia({
-                        audio: false,
-                        video: chosen?.deviceId
-                          ? { deviceId: { exact: chosen.deviceId } }
-                          : { facingMode: { ideal: facingMode } },
-                      });
-                      streamRef.current = stream;
-                      await ensureVideoPlaying();
-                    })
-                    .catch(() => {
-                      setNeedsPlayGesture(true);
-                    });
-                }}
-                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/10 px-4 text-xs font-medium text-white transition-colors hover:bg-white/15"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Probar otra lente</span>
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Android 2D Canvas Live Preview Mirror (bypasses hardware-overlay black screen bugs) */}
+      {useCanvasMirror && !staticImageUrl && (
+        <canvas
+          ref={previewCanvasRef}
+          aria-hidden="true"
+          className="absolute inset-0 z-0 h-full w-full"
+        />
       )}
 
       {/* Real Uploaded / Captured Photo Fallback */}
@@ -645,6 +716,48 @@ export const CameraManager: React.FC<CameraManagerProps> = ({
         aria-hidden="true"
         className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-28 bg-gradient-to-t from-black/65 via-black/20 to-transparent"
       />
+
+      {/* Android Recovery Overlay: only shown when stream is paused or outputting pitch black */}
+      {!staticImageUrl && needsPlayGesture && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#070a0f]/82 px-6 text-center backdrop-blur-sm">
+          <div className="max-w-xs space-y-4">
+            <div className="space-y-1.5">
+              <p className="text-sm font-medium text-slate-100">
+                La vista de cámara no mostró imagen en este teléfono.
+              </p>
+              {diagnosticInfo && (
+                <p className="font-mono-data text-[11px] leading-snug text-slate-400">
+                  {diagnosticInfo}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleManualPlay();
+                }}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-teal-500 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-teal-400 active:scale-[0.98]"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                <span>Mostrar cámara</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLensRestartToken((t) => t + 1);
+                }}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/10 px-4 text-xs font-medium text-white transition-colors hover:bg-white/15"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Probar otra lente</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Overlaid layers (AR TranslationOverlay, HUD, etc.) */}
       {children}

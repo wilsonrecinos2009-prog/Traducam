@@ -272,7 +272,7 @@ export default function App() {
         )}
 
         {/* Minimal Floating Top Bar */}
-        <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-4 px-4 pt-safe pb-2">
+        <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-4 px-4 pt-safe pb-2">
           <div className="pointer-events-auto flex min-w-0 flex-col">
             <span className="font-display text-base font-bold tracking-tight text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.75)] whitespace-nowrap">
               TraducCam
@@ -483,7 +483,7 @@ export default function App() {
 
         {/* Minimal Bottom Thumb Controls */}
         {!isCameraBlocked && (
-          <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-4 pb-safe">
+          <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex flex-col items-center gap-2 px-4 pb-safe">
             {!selectedBlock && blocks.length === 0 && !analysisError && (
               <p className="text-center text-xs font-medium text-white/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
                 {fallbackNotice
